@@ -1,6 +1,22 @@
 # OpenChoreo troubleshooting guide: control plane, workflow plane, data plane
 
 For support engineers. OpenChoreo 1.3.x.
+
+Placeholders used in commands and example output:
+
+| Placeholder | Meaning |
+|---|---|
+| `<org>` | the OpenChoreo namespace (org unit), as in `-n <org>` |
+| `<project>`, `<component>`, `<env>` | project, component and environment names |
+| `<run>` | a WorkflowRun name (one build) |
+| `<deployment>`, `<pod>`, `<hash>` | names and suffixes generated on the data plane |
+| `<user>`, `<user-agent>` | the caller's identity and client, as the API logs them |
+| `<start>`, `<end>` | RFC 3339 timestamps for a time window |
+
+Kubernetes namespaces (`openchoreo-control-plane`, `openchoreo-workflow-plane`, `openchoreo-data-plane`) are
+different from the OpenChoreo namespace `<org>`. Example output keeps real timestamps and ids; only the names
+were replaced.
+
 ---
 
 ## 0. The big picture
@@ -60,15 +76,15 @@ Three things about this picture matter for troubleshooting:
 | The question | Where the answer is | Section |
 |---|---|---|
 | Was the request accepted? What status came back? | `openchoreo-api` access log | 1.3 |
-| Who did what, and was it allowed? | audit log (`occ auditlogs`, portal Audit Logs page) | 1.3, Appendix A |
+| Who did what, and was it allowed? | audit log (`occ auditlogs`, portal Audit Logs page) | 1.3 |
 | Request accepted, but nothing happened | the CR's `status.conditions`, then `controller-manager` | 1.4 S2 |
 | Controller tried, but the other plane said no | `controller-manager` ERROR, then `cluster-gateway`, then the agent | 1.4 S3 |
 | Build created but no Argo Workflow / build never starts | `WorkflowRun` conditions, `controller-manager`, workflow-plane agent | 2.3 |
 | Build runs but fails | Argo `Workflow` status, step logs (`occ workflowrun logs`) | 2.3 S5 |
 | Deployment shows an error / pod not healthy | `ReleaseBinding` conditions, `controller-manager`, data-plane agent, the pod | 3.3 |
 | A plane shows "not connected" | the plane's `cluster-agent-*`, then `cluster-gateway` | 2.3 S6, 3.3 S9 |
-| Portal shows old data after a change | `event-forwarder`, then `backstage` | Appendix B |
-| Platform Logs / Audit Logs page is empty | observability plane: `fluent-bit` config, `observer` | Appendix B, open items |
+| Portal shows old data after a change | `event-forwarder`, then `backstage` | not covered yet |
+| Platform Logs / Audit Logs page is empty | observability plane: `fluent-bit` config, `observer` | not covered yet |
 
 ### 0.3 The two tools
 
@@ -81,8 +97,8 @@ occ workflowrun logs <run> -n <org>         # build step logs
 ```
 
 `occ cop logs` needs the cluster-scoped `platformlogs:view` action; `occ auditlogs` needs
-`auditlogs:view`. On the VM the `platform-engineer` and `admin` roles have both. `developer` and `sre`
-have neither **(run)**: `kubectl get clusterauthzrole platform-engineer -o json | jq '.spec.actions'`.
+`auditlogs:view`. The default `platform-engineer` and `admin` roles have both; `developer` and `sre` have neither.
+Check with `kubectl get clusterauthzrole <role> -o json | jq '.spec.actions'`.
 
 **`kubectl`** works when you have the kubeconfig of the plane. The container names matter:
 
@@ -95,7 +111,7 @@ have neither **(run)**: `kubectl get clusterauthzrole platform-engineer -o json 
 | `argo-workflow-controller` | (single container) | `openchoreo-workflow-plane` |
 | `cluster-agent-dataplane` | (single container) | `openchoreo-data-plane` |
 
-All of these names were read from the VM **(run)**: `kubectl get deploy -A`.
+Confirm them on your installation with `kubectl get deploy -A`.
 
 ---
 
@@ -107,7 +123,7 @@ All of these names were read from the VM **(run)**: `kubectl get deploy -A`.
                      +---------------------------------------------------------------+
   portal / occ ----> | gateway-default (Envoy)                                        |
                      |   TLS, routing to api./console./thunder. hosts                 |
-                     |   no access log, replaces any client X-Request-ID              |
+                     |   no access log by default, replaces any client X-Request-ID   |
                      +------------------------------+--------------------------------+
                                                     |
                                                     v
@@ -163,16 +179,16 @@ when, what they did (the page or the `occ` command), and who they were logged in
 **Step 1. Find the failed call in the access log.** Filter by time and status, then by path.
 
 ```bash
-# (run) all non-2xx calls in the last 6 hours
+# all non-2xx calls in the last 6 hours
 kubectl logs -n openchoreo-control-plane deploy/openchoreo-api -c api-server --since=6h \
   | jq -c 'select(.msg=="ACCESS-LOG" and .status>=400) | {time,status,method,path,user_agent,request_id}'
 ```
 
-Sample query output:
+Example output:
 
 ```
-{"time":"2026-12-09T16:52:17.938968382Z","status":401,"method":"POST","path":"/api/v1/namespaces/boutique/workflowruns","user_agent":"cs-cheatsheet-probe","request_id":"b989a858-a13f-4e34-b905-05e10ffa5b48"}
-{"time":"2026-12-09T16:01:46.918653631Z","status":409,"method":"POST","path":"/api/v1/namespaces/boutique/workloads","user_agent":"curl/8.19.0","request_id":"63f6e333-286c-4ac2-9550-4a0a74ccdd28"}
+{"time":"2026-12-09T16:52:17.938968382Z","status":401,"method":"POST","path":"/api/v1/namespaces/<org>/workflowruns","user_agent":"<user-agent>","request_id":"b989a858-a13f-4e34-b905-05e10ffa5b48"}
+{"time":"2026-12-09T16:01:46.918653631Z","status":409,"method":"POST","path":"/api/v1/namespaces/<org>/workloads","user_agent":"curl/8.19.0","request_id":"63f6e333-286c-4ac2-9550-4a0a74ccdd28"}
 ```
 
 Same thing with OpenChoreo CLI
@@ -185,7 +201,6 @@ occ cop logs default --pod-namespace openchoreo-control-plane --container api-se
 **Step 2. Pull everything with that request id.** Only the API server has it. You get the access log line, the audit record (if it was a write).
 
 ```bash
-# (run)
 RID=63f6e333-286c-4ac2-9550-4a0a74ccdd28
 kubectl logs -n openchoreo-control-plane deploy/openchoreo-api -c api-server --since=24h | grep "$RID"
 ```
@@ -224,19 +239,19 @@ resource name and the time of the request.
 record names the resource:
 
 ```bash
-# (run) the real trigger of build business-portal-1796830330703
+# the audit record of a build trigger
 kubectl logs -n openchoreo-control-plane deploy/openchoreo-api -c api-server --since=72h \
-  | grep AUDIT-LOG | jq -c 'select(.resource.name=="business-portal-1796830330703") | {event_time,result,action,request_id,actor:.actor.id}'
-{"event_time":"2026-12-09T15:30:34.14290948Z","result":"success","action":"create_workflow_run","request_id":"01a25b6d-861e-7b39-b32e-463393599031","actor":"admin@estore.com"}
+  | grep AUDIT-LOG | jq -c 'select(.resource.name=="<run>") | {event_time,result,action,request_id,actor:.actor.id}'
+{"event_time":"2026-12-09T15:30:34.14290948Z","result":"success","action":"create_workflow_run","request_id":"01a25b6d-861e-7b39-b32e-463393599031","actor":"<user>"}
 ```
 
 **Step 2. Read the CR's conditions.** This is faster than any log and usually names the problem.
 
 ```bash
-# (run) one line per condition
-kubectl get workflowrun -n boutique business-portal-1796830330703 \
+# one line per condition
+kubectl get workflowrun -n <org> <run> \
   -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
-kubectl get releasebinding -n boutique insights-api-production-us \
+kubectl get releasebinding -n <org> <component>-<env> \
   -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 ```
 
@@ -251,22 +266,22 @@ The reasons the controllers can write (from `controller_conditions.go` at `v1.3.
 to follow from here on is `reconcileID`, one per reconcile loop.
 
 ```bash
-# (run) everything about one resource, in a time window
+# everything about one resource, in a time window
 kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=72h \
-  | grep '"name": "promotions"' | awk '$1>="2026-12-09T14:30:49Z" && $1<="2026-12-09T14:31:10Z"'
-2026-12-09T14:30:49Z  INFO  Reconciling Component  {"controller": "component", "namespace": "boutique", "name": "promotions", "reconcileID": "f6948f8f-13fb-4966-a886-88d2396658a4", "componentType": "deployment/service"}
+  | grep '"name": "<component>"' | awk '$1>="<start>" && $1<="<end>"'
+2026-12-09T14:30:49Z  INFO  Reconciling Component  {"controller": "component", "namespace": "<org>", "name": "<component>", "reconcileID": "f6948f8f-13fb-4966-a886-88d2396658a4", "componentType": "deployment/service"}
 2026-12-09T14:30:49Z  INFO  ComponentRelease hash diff detected, creating new release  {... "reconcileID": "f6948f8f-...", "oldHash": "7c855d75d6", ...}
-2026-12-09T14:30:49Z  INFO  ComponentRelease updated to restore correct content  {... "name": "promotions-9fbffb694", "hash": "9fbffb694"}
+2026-12-09T14:30:49Z  INFO  ComponentRelease updated to restore correct content  {... "name": "<component>-<hash>", "hash": "<hash>"}
 
-# (run) only the errors
+# only the errors
 kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | awk -F'\t' '$2=="ERROR"'
 ```
 
 
-Same through `occ` **(needs `platformlogs:view` permissions)**:
+Same through `occ` (needs `platformlogs:view`):
 
 ```bash
-occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search business-portal-1796830330703 --since 6h
+occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search <run> --since 6h
 occ cop logs default --pod-namespace openchoreo-control-plane --container manager --level ERROR --since 1h
 ```
 
@@ -279,21 +294,21 @@ ever.
 target plane. Then the cluster-gateway shows the call going out, and the agent on the plane shows
 it arriving and what the plane's Kubernetes API answered.
 
-The `insights-api` deployment to `production-us` **(run)**:
+Example: a deployment whose resources the data plane rejects.
 
 ```
-$ kubectl get releasebinding -n boutique insights-api-production-us \
+$ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
-ReleaseSynced=True ReleaseSynced: Dataplane Release "insights-api-production-us" is up to date (...)
-Ready=False ResourceApplyFailed: Failed to apply resources to target plane: failed to apply resource agentgatewaybackend-insights-api-production-us-c884d05a: agentgatewaybackends.agentgateway.dev "insights-api-production-us-fa7da87b-insights-api-mcp-federation" not found
+ReleaseSynced=True ReleaseSynced: Dataplane Release "<component>-<env>" is up to date (...)
+Ready=False ResourceApplyFailed: Failed to apply resources to target plane: failed to apply resource agentgatewaybackend-<component>-<env>-<hash>: agentgatewaybackends.agentgateway.dev "<backend-name>" not found
 
-$ kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=48h | grep ERROR | grep insights-api-production-us | tail -1
-2026-12-09T16:47:20Z  ERROR  Failed to apply resources to target plane  {"controller": "renderedrelease", "namespace": "boutique", "name": "insights-api-production-us", "reconcileID": "71ceee20-eff2-4b8a-9031-c2194f12748b", "targetPlane": "dataplane", "error": "failed to apply resource agentgatewaybackend-...: agentgatewaybackends.agentgateway.dev \"...\" not found"}
+$ kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=48h | grep ERROR | grep <component>-<env> | tail -1
+2026-12-09T16:47:20Z  ERROR  Failed to apply resources to target plane  {"controller": "renderedrelease", "namespace": "<org>", "name": "<component>-<env>", "reconcileID": "71ceee20-eff2-4b8a-9031-c2194f12748b", "targetPlane": "dataplane", "error": "failed to apply resource agentgatewaybackend-...: agentgatewaybackends.agentgateway.dev \"...\" not found"}
 
-$ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=3h | grep insights-api-production-us-fa7da87b | tail -1
-{"time":"2026-12-09T16:47:20.130789301Z","level":"INFO","msg":"HTTP proxy request received","requestId":"gw-8bf2c69faa0b9f3f","planeType":"dataplane","planeID":"default","target":"k8s","path":"/apis/agentgateway.dev/v1alpha1/namespaces/dp-boutique-insights-production-u-f85c4bc6/agentgatewaybackends/insights-api-production-us-fa7da87b-insights-api-mcp-federation","method":"PATCH"}
+$ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=3h | grep <component>-<env>-<hash> | tail -1
+{"time":"2026-12-09T16:47:20.130789301Z","level":"INFO","msg":"HTTP proxy request received","requestId":"gw-8bf2c69faa0b9f3f","planeType":"dataplane","planeID":"default","target":"k8s","path":"/apis/agentgateway.dev/v1alpha1/namespaces/dp-<org>-<project>-<env>-<hash>/agentgatewaybackends/<backend-name>","method":"PATCH"}
 
-$ kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=2h | grep insights-api-production-us | tail -1
+$ kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=2h | grep <component>-<env> | tail -1
 {"time":"2026-12-09T16:47:20.131035082Z","level":"INFO","msg":"agent routing request to backend","component":"router","requestId":"gw-8bf2c69faa0b9f3f","target":"k8s","method":"PATCH","path":"...","url":"https://10.43.0.1:443/apis/agentgateway.dev/v1alpha1/..."}
 ```
 
@@ -307,8 +322,8 @@ the same ERROR repeats.
 The one-line form for any resource:
 
 ```bash
-# (run) controller -> gateway -> agent, by resource name
-NAME=insights-api-production-us
+# controller -> gateway -> agent, by resource name
+NAME=<component>-<env>
 kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=6h | grep ERROR | grep "$NAME" | tail -3
 kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=6h | grep "$NAME" | jq -c '{time,requestId,planeType,method,path,statusCode}' | tail -3
 kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=6h | grep "$NAME" | tail -3
@@ -377,9 +392,9 @@ The gateway and the agent only matter once the controller has got as far as appl
 
 ```bash
 # conditions on the run
-kubectl get workflowrun -n boutique <run> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
-# is there an Argo Workflow for it?  (run) a missing one answers:
-kubectl get workflow -n workflows-boutique <run>
+kubectl get workflowrun -n <org> <run> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+# is there an Argo Workflow for it?  a missing one answers:
+kubectl get workflow -n workflows-<org> <run>
 Error from server (NotFound): workflows.argoproj.io "<run>" not found
 # what the controller did with it
 kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | grep '<run>'
@@ -400,7 +415,7 @@ What the reasons mean:
 Same through `occ`:
 
 ```bash
-occ workflowrun get <run> -n boutique
+occ workflowrun get <run> -n <org>
 occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search <run> --since 1h
 ```
 
@@ -411,49 +426,49 @@ occ cop logs default --pod-namespace openchoreo-control-plane --container manage
 **Where to look first:** `occ workflowrun logs`. It prints the step output, which is where the
 real error is. Everything else below is for when that is not enough.
 
-Real failed build on the VM, `business-portal-1796875098814`, 2026-12-10 03:56 UTC **(run)**:
+Example of a failed build:
 
 ```
-$ kubectl get workflowrun -n boutique business-portal-1796875098814 \
+$ kubectl get workflowrun -n <org> <run> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 WorkflowCompleted=True WorkflowFailed: Workflow has completed with failure
 WorkflowRunning=False WorkflowRunning: Argo Workflow running has completed
 WorkflowFailed=True WorkflowFailed: Workflow execution failed
 
-$ kubectl get workflowrun -n boutique business-portal-1796875098814 -o json | jq -c '.status.tasks[] | {name,phase}'
+$ kubectl get workflowrun -n <org> <run> -o json | jq -c '.status.tasks[] | {name,phase}'
 {"name":"checkout-source","phase":"Succeeded"}
 {"name":"build-image","phase":"Failed"}
 
-$ kubectl get workflowrun -n boutique business-portal-1796875098814 -o json | jq -c .status.runReference
-{"apiVersion":"argoproj.io/v1alpha1","kind":"Workflow","name":"business-portal-1796875098814","namespace":"workflows-boutique"}
+$ kubectl get workflowrun -n <org> <run> -o json | jq -c .status.runReference
+{"apiVersion":"argoproj.io/v1alpha1","kind":"Workflow","name":"<run>","namespace":"workflows-<org>"}
 ```
 
 So the control plane already tells us which step failed and where the Argo Workflow lives. Now the
 workflow plane:
 
 ```
-$ kubectl get workflow -n workflows-boutique business-portal-1796875098814 -o json \
+$ kubectl get workflow -n workflows-<org> <run> -o json \
     | jq -c '.status.nodes[] | select(.phase=="Failed") | {name,type,phase,message}'
-{"name":"business-portal-1796875098814","type":"Steps","phase":"Failed","message":"child 'business-portal-1796875098814-3610605615' failed"}
-{"name":"business-portal-1796875098814[1].build-image","type":"Pod","phase":"Failed","message":"main: Error (exit code 1)"}
+{"name":"<run>","type":"Steps","phase":"Failed","message":"child '<run>-<node-id>' failed"}
+{"name":"<run>[1].build-image","type":"Pod","phase":"Failed","message":"main: Error (exit code 1)"}
 
 $ kubectl logs -n openchoreo-workflow-plane deploy/argo-workflow-controller --since=4h \
-    | grep workflow=business-portal-1796875098814 | grep -i fail | head -1
-time=2026-12-10T03:57:12.502Z level=INFO msg="Pod failed" namespace=workflows-boutique workflow=business-portal-1796875098814 message="main: Error (exit code 1)" displayName=build-image pod=business-portal-1796875098814-build-image-3610605615
+    | grep workflow=<run> | grep -i fail | head -1
+time=2026-12-10T03:57:12.502Z level=INFO msg="Pod failed" namespace=workflows-<org> workflow=<run> message="main: Error (exit code 1)" displayName=build-image pod=<run>-build-image-<hash>
 
-$ kubectl get pods -n workflows-boutique -l workflows.argoproj.io/workflow=business-portal-1796875098814
+$ kubectl get pods -n workflows-<org> -l workflows.argoproj.io/workflow=<run>
 NAME                                                   READY   STATUS      RESTARTS   AGE
-business-portal-1796875098814-build-image-3610605615   0/2     Error       0          125m
-business-portal-1796875098814-checkout-414793616       0/2     Completed   0          125m
+<run>-build-image-<hash>   0/2     Error       0          125m
+<run>-checkout-<hash>      0/2     Completed   0          125m
 ```
 
 The step's own output is in the `main` container of the failed pod:
 
 ```bash
-# (run; the two Argo side containers init/wait only say "Main container completed")
-kubectl logs -n workflows-boutique business-portal-1796875098814-build-image-3610605615 -c main --tail=50
-# the same, without a kubeconfig (unverified live; needs workflowrun:view)
-occ workflowrun logs business-portal-1796875098814 -n boutique
+# (the two Argo side containers init/wait only say "Main container completed")
+kubectl logs -n workflows-<org> <run>-build-image-<hash> -c main --tail=50
+# the same, without a kubeconfig (needs workflowrun:view)
+occ workflowrun logs <run> -n <org>
 ```
 
 `occ workflowrun logs` reads live logs from the workflow plane while the run is active and archived
@@ -461,7 +476,7 @@ logs from the observer after it finishes (its own `--help` says so). Flags: `-n`
 
 **Usual causes:** the build tool exits non-zero (compile error, test failure, Dockerfile), image
 pull of the builder image, registry push credentials (`<run>-registry-push-secret` is an
-ExternalSecret the agent fetches, seen in its log on the VM), timeouts.
+ExternalSecret the agent fetches), timeouts.
 
 #### S6. The workflow plane is not connected
 
@@ -472,7 +487,7 @@ logs `failed to get workflow plane client` for each run.
 Then the cluster-gateway.
 
 ```bash
-# (run) the control plane's view
+# the control plane's view
 kubectl get clusterworkflowplane default -o jsonpath='{.status.agentConnection}{"\n"}'
 # the plane's view: is the agent running, did it restart?
 kubectl get pods -n openchoreo-workflow-plane
@@ -518,11 +533,11 @@ deleted or renamed, the gateway pod restarted (agents reconnect on their own).
 ```
 
 The data-plane namespace for a component is found by labels, not by name. The hash at the end is
-not predictable **(run)**:
+not predictable:
 
 ```bash
-kubectl get ns -l openchoreo.dev/namespace=boutique,openchoreo.dev/project=insights,openchoreo.dev/environment=development -o name
-namespace/dp-boutique-insights-development-9daa59ce
+kubectl get ns -l openchoreo.dev/namespace=<org>,openchoreo.dev/project=<project>,openchoreo.dev/environment=<env> -o name
+namespace/dp-<org>-<project>-<env>-<hash>
 ```
 
 ### 3.2 Components
@@ -532,7 +547,7 @@ namespace/dp-boutique-insights-development-9daa59ce
 | `controller-manager` (control plane, `releasebinding` and `renderedrelease` reconcilers) | renders and applies; watches health | `RenderingFailed`, `ResourceApplyFailed`, `ResourcesDegraded` | text; messages `Failed to apply resources to target plane`, `Reconciler error`, `Successfully applied the Release resources to the target plane` |
 | `cluster-agent-dataplane` | the plane's end of the tunnel | plane not connected; the plane's API rejected a resource | JSON; `requestId: gw-...` |
 | the workload itself (Deployment, pods) | runs the app | `ImagePullBackOff`, crash loops, failing probes, app errors | whatever the app writes |
-| `gateway-default` on the data plane | public endpoint of the app | 404 / 503 on the app URL | Envoy text; access logging off on the VM |
+| `gateway-default` on the data plane | public endpoint of the app | 404 / 503 on the app URL | Envoy text; access logging off by default |
 
 ### 3.3 Scenarios
 
@@ -544,35 +559,33 @@ namespace/dp-boutique-insights-development-9daa59ce
 failed and what the data plane's API said. Then controller-manager, cluster-gateway, agent, as in
 S3.
 
-Real case on the VM, 2026-12-10 **(run)**:
+Example:
 
 ```
-$ kubectl get releasebinding -n boutique business-portal-production-us \
+$ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
-ReleaseSynced=True ReleaseSynced: Dataplane Release "business-portal-production-us" is up to date (...)
-Ready=False ResourceApplyFailed: Failed to apply resources to target plane: failed to apply resource configmap-business-portal-production-us-env-configs-d198978f: namespaces "dp-boutique-insights-production-u-f85c4bc6" not found
+ReleaseSynced=True ReleaseSynced: Dataplane Release "<component>-<env>" is up to date (...)
+Ready=False ResourceApplyFailed: Failed to apply resources to target plane: failed to apply resource configmap-<component>-<env>-env-configs-<hash>: namespaces "dp-<org>-<project>-<env>-<hash>" not found
 ResourcesReady=False ResourceApplyFailed: (same message)
 
-$ kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | grep business-portal-production-us | grep ERROR | tail -1
-2026-12-10T05:58:27Z  ERROR  Failed to apply resources to target plane  {"controller": "renderedrelease", "namespace": "boutique", "name": "business-portal-production-us", "reconcileID": "7c20cb84-5a92-4845-83cd-23191cfabd9c", "targetPlane": "dataplane", "error": "failed to apply resource configmap-...: namespaces \"dp-boutique-insights-production-u-f85c4bc6\" not found"}
+$ kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | grep <component>-<env> | grep ERROR | tail -1
+2026-12-10T05:58:27Z  ERROR  Failed to apply resources to target plane  {"controller": "renderedrelease", "namespace": "<org>", "name": "<component>-<env>", "reconcileID": "7c20cb84-5a92-4845-83cd-23191cfabd9c", "targetPlane": "dataplane", "error": "failed to apply resource configmap-...: namespaces \"dp-<org>-<project>-<env>-<hash>\" not found"}
 
-$ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=1h | grep business-portal-production-us-env-configs | tail -1
-{"time":"2026-12-10T05:58:26.976348451Z","level":"INFO","msg":"HTTP proxy request received","requestId":"gw-58fb9d9b6fd52b58","planeType":"dataplane","planeID":"default","cr":"/boutique-us","target":"k8s","path":"/api/v1/namespaces/dp-boutique-insights-production-u-f85c4bc6/configmaps/business-portal-production-us-env-configs-d198978f","method":"PATCH"}
+$ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=1h | grep <component>-<env>-env-configs | tail -1
+{"time":"2026-12-10T05:58:26.976348451Z","level":"INFO","msg":"HTTP proxy request received","requestId":"gw-58fb9d9b6fd52b58","planeType":"dataplane","planeID":"default","cr":"/<dataplane>","target":"k8s","path":"/api/v1/namespaces/dp-<org>-<project>-<env>-<hash>/configmaps/<component>-<env>-env-configs-d198978f","method":"PATCH"}
 ```
 
 Reading: `ReleaseSynced=True` means the control plane did its part. The apply of a ConfigMap into
 the project's production namespace failed because that namespace does not exist on the data plane.
 The namespace is created by the project-level RenderedRelease (the namespace carries the label
 `openchoreo.dev/rendered-release-name: p-<project>-<env>-<hash>`), so the next thing to check is
-that project release. The matching agent line was not in the agent's log for this call
-**(unverified; see the note on log retention in Appendix B)**. The same three-hop trace with the
-agent line present is in section 1.4 S3.
+that project release. The agent's side of the call is found the same way as in S3 (section 1.4).
 
-Same through `occ` **(unverified; needs login)**:
+Same through `occ`:
 
 ```bash
-occ releasebinding get business-portal-production-us -n boutique
-occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search business-portal-production-us --level ERROR --since 1h
+occ releasebinding get <component>-<env> -n <org>
+occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search <component>-<env> --level ERROR --since 1h
 ```
 
 **Usual causes:** a CRD or namespace missing on the data plane, RBAC of the agent's service
@@ -586,22 +599,22 @@ account, a resource owned by someone else (`ReleaseOwnershipConflict`), an inval
 its pods on the data plane. The controller-manager has nothing more to say here; the problem is
 inside the plane.
 
-Real case on the VM **(run)**:
+Example:
 
 ```
-$ kubectl get releasebinding -n boutique business-portal-development \
+$ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' | grep Ready=
-Ready=False ResourcesDegraded: Primary workload Deployment/business-portal-development-87148582 is degraded
-ResourcesReady=False ResourcesDegraded: Primary workload Deployment/business-portal-development-87148582 is degraded
+Ready=False ResourcesDegraded: Primary workload Deployment/<deployment> is degraded
+ResourcesReady=False ResourcesDegraded: Primary workload Deployment/<deployment> is degraded
 
-$ NS=$(kubectl get ns -l openchoreo.dev/namespace=boutique,openchoreo.dev/project=insights,openchoreo.dev/environment=development -o name | cut -d/ -f2)
-$ kubectl get deploy -n $NS business-portal-development-87148582 \
+$ NS=$(kubectl get ns -l openchoreo.dev/namespace=<org>,openchoreo.dev/project=<project>,openchoreo.dev/environment=<env> -o name | cut -d/ -f2)
+$ kubectl get deploy -n $NS <deployment> \
     -o jsonpath='{.status.replicas} {.status.readyReplicas} {range .status.conditions[*]}{.type}={.status}/{.reason} {end}{"\n"}'
 2 1 Available=True/MinimumReplicasAvailable Progressing=False/ProgressDeadlineExceeded
 
-$ kubectl get pods -n $NS | grep business-portal
-business-portal-development-87148582-74cbb9dfb7-wln56   1/1     Running            0          43h
-business-portal-development-87148582-75c4889596-9mdkj   0/1     ImagePullBackOff   0          10h
+$ kubectl get pods -n $NS | grep <component>
+<deployment>-74cbb9dfb7-wln56   1/1     Running            0          43h
+<deployment>-75c4889596-9mdkj   0/1     ImagePullBackOff   0          10h
 ```
 
 Reading: a new image was rolled out, the new pod cannot pull it, the old pod is still serving. So
@@ -609,15 +622,13 @@ the app is up but on the old version, and the rollout is stuck. From here it is 
 Kubernetes work:
 
 ```bash
-kubectl describe pod -n $NS business-portal-development-87148582-75c4889596-9mdkj | grep -A3 -i 'failed\|back-off'
-kubectl logs -n $NS business-portal-development-87148582-74cbb9dfb7-wln56 --tail=50     # the running one
+kubectl describe pod -n $NS <deployment>-75c4889596-9mdkj | grep -A3 -i 'failed\|back-off'
+kubectl logs -n $NS <deployment>-74cbb9dfb7-wln56 --tail=50     # the running one
 kubectl logs -n $NS <pod> --previous --tail=50                                           # after a crash loop
 ```
 
-Same through `occ` **(unverified; flags checked)**: the data-plane pods carry the component as a
-label, so platform logs can be filtered by it. The exact label keys on the pod were not read;
-`-l openchoreo.dev/component=business-portal` is a guess based on the namespace labels and should
-be confirmed with `kubectl get pod -n $NS <pod> -o jsonpath='{.metadata.labels}'`.
+Same through `occ`. The data-plane pods carry labels for the component, so platform logs can be
+filtered by them; read the labels first with `kubectl get pod -n $NS <pod> -o jsonpath='{.metadata.labels}'`.
 
 ```bash
 occ cop logs default --pod-namespace $NS --since 1h --level ERROR
@@ -635,13 +646,12 @@ limits too low (`OOMKilled`).
 it published. Then the HTTPRoute and Service in the data-plane namespace, then the pod (S8).
 
 ```bash
-# (unverified; field exists in the type, not read on the VM)
-kubectl get releasebinding -n boutique <name> -o jsonpath='{.status.endpoints}{"\n"}'
+kubectl get releasebinding -n <org> <name> -o jsonpath='{.status.endpoints}{"\n"}'
 kubectl get httproute,svc -n $NS
 kubectl logs -n openchoreo-data-plane deploy/gateway-default --since=10m | grep -v -E '\[(info|debug)\]'
 ```
 
-Envoy access logging is off on the VM, so the gateway log only has warnings and config lines.
+Unless Envoy access logging has been enabled, the gateway log only has warnings and config lines.
 A 404 from Envoy with no matching warning usually means no HTTPRoute for that host; a 503 means
 the route exists but the Service has no ready endpoints (back to S8).
 

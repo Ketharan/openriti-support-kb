@@ -13,14 +13,23 @@ directory layout leaves room for more guides and, later, for packaging them as a
 
 ```
 docs/
-  openchoreo/        guides about OpenChoreo, one topic per file
+  openchoreo/          guides about OpenChoreo, one topic per file
+    diagrams/          Mermaid sources (.mmd) of the diagrams, plus the render config
+    images/            the rendered SVGs that the guides embed
 ```
+
+The guides embed rendered SVGs instead of Mermaid code blocks. GitHub's in-page Mermaid
+renderer sizes the boxes from the browser's text measurement, and in some browsers that
+measurement is wrong and the text in every box is cut off. A rendered SVG looks the same
+everywhere. To change a diagram, edit the `.mmd` file, render it again with Mermaid 11.17.2
+(or newer) and `diagrams/config.json` (plain SVG text labels, no HTML labels), and commit both
+files.
 
 Planned, not yet present: `skills/` for agent-skill packaging of the guides.
 
 ## Conventions
 
 - Kubernetes namespaces in the guide are `openchoreo-control-plane`, `openchoreo-workflow-plane`,
-  `openchoreo-data-plane`. The OpenChoreo namespace (the org unit) in the examples is `boutique`.
+  `openchoreo-data-plane`. The OpenChoreo namespace (the org unit) is written `<org>`.
 - `(run)` next to a command means it was run on a live 1.3.4 installation and the output shown is
   real, trimmed. Example names and ids come from that installation; replace them with yours.

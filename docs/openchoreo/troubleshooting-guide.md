@@ -59,37 +59,9 @@ front door. It checks the token and the permission, then writes a custom resourc
 controller-manager watches that CR and does the real work. When the work has to happen on another
 plane, the controller-manager sends it through the cluster-gateway to the agent that runs on that plane.
 
-```mermaid
-flowchart TB
-    user(["User: portal or occ"])
+![Request path through the control plane, workflow plane and data plane](images/request-path.svg)
 
-    subgraph cp["Control plane (namespace openchoreo-control-plane)"]
-        envoy["gateway-default<br/>Envoy public gateway"]
-        api["openchoreo-api<br/>checks token and permission<br/>writes the CR<br/>logs ACCESS-LOG and AUDIT-LOG"]
-        k8s[("Kubernetes API<br/>the CR and its status.conditions")]
-        cm["controller-manager<br/>watches the CR, renders, sets status"]
-        gw["cluster-gateway<br/>hub for the plane agents<br/>one gw-id per call"]
-    end
-
-    subgraph wp["Workflow plane (namespace openchoreo-workflow-plane)"]
-        wagent["cluster-agent-workflowplane"]
-        argo["Argo Workflow and build pods<br/>namespace workflows-(org)"]
-    end
-
-    subgraph dp["Data plane (namespace openchoreo-data-plane)"]
-        dagent["cluster-agent-dataplane"]
-        work["Deployments, Services, HTTPRoutes<br/>namespace dp-(org)-(project)-(env)-(hash)"]
-    end
-
-    user --> envoy --> api
-    api -- "writes CR" --> k8s
-    k8s -. "watches" .-> cm
-    cm -- "apply these resources on plane X" --> gw
-    wagent -- "dials in" --> gw
-    dagent -- "dials in" --> gw
-    gw -. "tunnel, requestId gw-..." .-> wagent --> argo
-    gw -. "tunnel, requestId gw-..." .-> dagent --> work
-```
+<sub>Source: [diagrams/request-path.mmd](diagrams/request-path.mmd)</sub>
 
 Three things about this picture matter for troubleshooting:
 
@@ -153,28 +125,9 @@ Confirm them on your installation with `kubectl get deploy -A`.
 
 ### 2.1 Diagram
 
-```mermaid
-flowchart TB
-    user(["portal / occ"])
-    envoy["gateway-default (Envoy)<br/>TLS, routes api. / console. / thunder. hosts<br/>no access log by default<br/>replaces any client X-Request-ID"]
-    api["openchoreo-api (container api-server)<br/>1. validate token (Thunder JWKS)<br/>2. check permission (authz roles and bindings)<br/>3. validate body, write or read the CR<br/>logs: ACCESS-LOG every call, AUDIT-LOG every write"]
-    cm["controller-manager (container manager)<br/>one reconciler per CR kind: component, componentrelease,<br/>releasebinding, renderedrelease, workflowrun, ...<br/>renders templates, sets status.conditions"]
-    gw["cluster-gateway<br/>holds the connections from every plane agent<br/>proxies k8s calls to them, one gw-id per call"]
-    wagent(["agent on the workflow plane"])
-    dagent(["agent on the data plane"])
+![Control plane components](images/control-plane.svg)
 
-    user --> envoy --> api
-    api -- "CR written" --> cm
-    cm -- "apply on plane X" --> gw
-    wagent -. "dials in" .-> gw
-    dagent -. "dials in" .-> gw
-
-    subgraph also["Also in the control plane"]
-        ef["event-forwarder<br/>CR change -> webhook -> backstage"]
-        bs["backstage<br/>the portal"]
-        kg["kgateway<br/>configures gateway-default"]
-    end
-```
+<sub>Source: [diagrams/control-plane.mmd](diagrams/control-plane.mmd)</sub>
 
 The Envoy gateway and the cluster-gateway are different things. The first one is the public entry.
 The second one is the hub for the plane agents. When someone says "the gateway" ask which one.
@@ -376,28 +329,18 @@ Left for the portal walkthrough. The fields to filter on are the ones above: `re
 
 ### 3.1 Diagram
 
-```mermaid
-flowchart LR
-    subgraph cp["Control plane"]
-        api["openchoreo-api<br/>POST .../workflowruns"]
-        wr[("WorkflowRun CR")]
-        cm["controller-manager, workflowrun reconciler<br/>1. resolve the Workflow template<br/>2. find the workflow plane for the org<br/>3. render the Argo Workflow<br/>4. make sure namespace, SA, Role exist<br/>5. apply the Argo Workflow<br/>6. watch it, copy phase and tasks back"]
-        gw["cluster-gateway<br/>gw-id per call"]
-    end
+![Workflow plane: from the WorkflowRun to the build pods](images/workflow-plane.svg)
 
-    subgraph wp["Workflow plane (namespace openchoreo-workflow-plane)"]
-        agent["cluster-agent-workflowplane<br/>dialled in to cluster-gateway"]
-        k8s[("Kubernetes API of the workflow plane")]
-        argowf["Workflow (run-name), Argo CR<br/>namespace workflows-(org)"]
-        pods["pods: (run)-checkout-(hash)<br/>(run)-build-image-(hash)"]
-        argoctl["argo-workflow-controller<br/>runs the pods, sets Workflow.status"]
-    end
+<sub>Source: [diagrams/workflow-plane.mmd](diagrams/workflow-plane.mmd)</sub>
 
-    api --> wr -. "watches" .-> cm
-    cm --> gw -. "tunnel" .-> agent --> k8s --> argowf
-    argoctl --> argowf
-    argoctl --> pods
-```
+The workflowrun reconciler, in order:
+
+1. resolve the Workflow template;
+2. find the workflow plane for the org;
+3. render the Argo Workflow;
+4. make sure the namespace, ServiceAccount and Role exist on the plane;
+5. apply the Argo Workflow through the cluster-gateway;
+6. watch it, and copy the phase and the tasks back to the WorkflowRun status.
 
 ### 3.2 Components
 
@@ -553,26 +496,9 @@ deleted or renamed, the gateway pod restarted (agents reconnect on their own).
 
 ### 4.1 Diagram
 
-```mermaid
-flowchart LR
-    subgraph cp["Control plane"]
-        comp["Component"] --> crel["ComponentRelease<br/>(the rendered component)"]
-        rb["ReleaseBinding<br/>one per environment<br/>created by deploy or promote"]
-        cm["controller-manager<br/>releasebinding reconciler: resolve env, data plane, connections, produce the RenderedRelease<br/>renderedrelease reconciler: apply every resource on the target plane, watch health"]
-        gw["cluster-gateway<br/>gw-id per call"]
-    end
+![Data plane: from the Component to the running workload](images/data-plane.svg)
 
-    subgraph dp["Data plane (namespace openchoreo-data-plane)"]
-        agent["cluster-agent-dataplane<br/>dialled in to cluster-gateway"]
-        k8s[("Kubernetes API of the data plane")]
-        res["namespace dp-(org)-(project)-(env)-(hash)<br/>Deployment, Service, HTTPRoute,<br/>ConfigMap, AgentgatewayBackend, ..."]
-        envoy["gateway-default (Envoy)<br/>serves the app's public endpoint"]
-    end
-
-    crel --> rb -. "watches" .-> cm
-    cm --> gw -. "tunnel" .-> agent --> k8s --> res
-    envoy --> res
-```
+<sub>Source: [diagrams/data-plane.mmd](diagrams/data-plane.mmd)</sub>
 
 The data-plane namespace for a component is found by labels, not by name. The hash at the end is
 not predictable:

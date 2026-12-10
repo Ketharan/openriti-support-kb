@@ -1,0 +1,22 @@
+flowchart TB
+    user(["portal or occ"])
+    envoy["gateway-default, Envoy<br/>TLS; routes api, console, thunder<br/>replaces client X-Request-ID"]
+    api["openchoreo-api<br/>container api-server<br/>token, permission, validate, write CR<br/>ACCESS-LOG and AUDIT-LOG"]
+    cm["controller-manager<br/>container manager<br/>one reconciler per CR kind<br/>renders, sets status.conditions"]
+    gw["cluster-gateway<br/>holds the agent connections<br/>proxies k8s calls, gw-id per call"]
+    wagent(["workflow-plane agent"])
+    dagent(["data-plane agent"])
+
+    user --> envoy --> api
+    api -- "CR written" --> cm
+    cm -- "apply on plane X" --> gw
+    wagent -. "dials in" .-> gw
+    dagent -. "dials in" .-> gw
+
+    subgraph also["Also in the control plane"]
+        ef["event-forwarder<br/>CR change to Backstage"]
+        bs["backstage<br/>the portal"]
+        kg["kgateway<br/>configures gateway-default"]
+    end
+
+    gw ~~~ ef

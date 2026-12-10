@@ -94,17 +94,20 @@ Three things about this picture matter for troubleshooting:
 
 ### 1.3 The two tools
 
-**`occ`** works from any laptop with a login. Two commands give logs:
+**`occ`** works from any laptop with a login. Three commands give logs:
 
-```
-occ cop logs default [filters]              # platform logs: raw container logs of any pod the collector sees
-occ auditlogs [filters]                     # who did what through the API
-occ workflowrun logs <run> -n <org>         # build step logs
-```
+| Command | What it reads | Action it needs |
+|---|---|---|
+| `occ cop logs default [filters]` | platform logs: the raw container logs of any pod the collector sees | `platformlogs:view` (cluster-scoped) |
+| `occ auditlogs [filters]` | who did what through the API | `auditlogs:view` |
+| `occ workflowrun logs <run> -n <org>` | build step logs | `workflowrun:view` |
 
-`occ cop logs` needs the cluster-scoped `platformlogs:view` action; `occ auditlogs` needs
-`auditlogs:view`. The default `platform-engineer` and `admin` roles have both; `developer` and `sre` have neither.
-Check with `kubectl get clusterauthzrole <role> -o json | jq '.spec.actions'`.
+The default `platform-engineer` and `admin` roles have the first two actions; `developer` and
+`sre` have neither. To see what a role allows:
+
+```bash
+kubectl get clusterauthzrole <role> -o json | jq '.spec.actions'
+```
 
 **`kubectl`** works when you have the kubeconfig of the plane. The container names matter:
 
@@ -134,14 +137,36 @@ The second one is the hub for the plane agents. When someone says "the gateway" 
 
 ### 2.2 Components and the failures that land in their logs
 
-| Component | What it does | What failure lands here | Log format and the field to grep |
-|---|---|---|---|
-| `openchoreo-api` | front door; token, permission, validation; writes CRs | every 401, 403, 404, 409, 422, 5xx a user sees; build trigger refused; deploy request refused | JSON. `msg` is `ACCESS-LOG`, `AUDIT-LOG` or a handler message. Grep `request_id`, `path`, `status` |
-| `controller-manager` | watches CRs, renders, applies to planes, writes `status.conditions` | request was accepted but nothing happened; `RenderingFailed`; `ResourceApplyFailed`; WorkflowRun never starts | text, tab separated: `<time>  LEVEL  message  {json}`. Grep the resource `name`, then `reconcileID` |
-| `cluster-gateway` | hub for plane agents; proxies k8s calls | plane "not connected"; apply reached the plane and the plane's k8s API said no | JSON. `requestId: gw-...`, `planeType`, `planeID`, `path`, `method`, `statusCode` |
-| `event-forwarder` | sends CR changes to Backstage as webhooks | portal shows old data | JSON. `url`, `kind`, `name`, `attempt`, `error` |
-| `backstage` | the portal | portal page errors | JSON (winston). `level`, `message`, `status`. No request id |
+**`openchoreo-api`**: the front door. Checks the token and the permission, validates the body,
+writes the CR.
 
+- Lands here: every 401, 403, 404, 409, 422 and 5xx a user sees; a refused build trigger or deploy.
+- Log: JSON. `msg` is `ACCESS-LOG`, `AUDIT-LOG` or a handler message. Grep `request_id`, `path`,
+  `status`.
+
+**`controller-manager`**: watches the CRs, renders, applies to the planes, writes
+`status.conditions`.
+
+- Lands here: the request was accepted but nothing happened; `RenderingFailed`;
+  `ResourceApplyFailed`; a WorkflowRun that never starts.
+- Log: text, tab separated: `<time>  LEVEL  message  {json}`. Grep the resource `name`, then
+  `reconcileID`.
+
+**`cluster-gateway`**: the hub for the plane agents. Proxies Kubernetes calls to them.
+
+- Lands here: a plane "not connected"; an apply that reached the plane and was refused by the
+  plane's Kubernetes API.
+- Log: JSON. `requestId: gw-...`, `planeType`, `planeID`, `path`, `method`, `statusCode`.
+
+**`event-forwarder`**: sends CR changes to Backstage as webhooks.
+
+- Lands here: the portal shows old data.
+- Log: JSON. `url`, `kind`, `name`, `attempt`, `error`.
+
+**`backstage`**: the portal.
+
+- Lands here: portal page errors.
+- Log: JSON (winston). `level`, `message`, `status`. No request id.
 
 ### 2.3 Finding the request in the API server
 
@@ -163,14 +188,15 @@ Example output:
 {"time":"2026-12-09T16:01:46.918653631Z","status":409,"method":"POST","path":"/api/v1/namespaces/<org>/workloads","user_agent":"curl/8.19.0","request_id":"63f6e333-286c-4ac2-9550-4a0a74ccdd28"}
 ```
 
-Same thing with OpenChoreo CLI
+The same through `occ`:
 
 ```bash
 occ cop logs default --pod-namespace openchoreo-control-plane --container api-server --since 6h -o json \
   | jq -r '.log' | jq -c 'select(.msg=="ACCESS-LOG" and .status>=400) | {time,status,method,path,request_id}'
 ```
 
-**Step 2. Pull everything with that request id.** Only the API server has it. You get the access log line, the audit record (if it was a write).
+**Step 2. Pull everything with that request id.** Only the API server has it. You get the access
+log line and, if it was a write, the audit record.
 
 ```bash
 RID=63f6e333-286c-4ac2-9550-4a0a74ccdd28
@@ -213,7 +239,13 @@ record names the resource:
 ```bash
 # the audit record of a build trigger
 kubectl logs -n openchoreo-control-plane deploy/openchoreo-api -c api-server --since=72h \
-  | grep AUDIT-LOG | jq -c 'select(.resource.name=="<run>") | {event_time,result,action,request_id,actor:.actor.id}'
+  | grep AUDIT-LOG \
+  | jq -c 'select(.resource.name=="<run>") | {event_time,result,action,request_id,actor:.actor.id}'
+```
+
+Output:
+
+```
 {"event_time":"2026-12-09T15:30:34.14290948Z","result":"success","action":"create_workflow_run","request_id":"01a25b6d-861e-7b39-b32e-463393599031","actor":"<user>"}
 ```
 
@@ -229,10 +261,17 @@ kubectl get releasebinding -n <org> <component>-<env> \
 
 The reasons the controllers can write (from `controller_conditions.go` at `v1.3.4`):
 
-| CR | Reasons that mean "stuck in the control plane" | Reasons that mean "the other plane failed" |
-|---|---|---|
-| `WorkflowRun` | `WorkflowPending`, `WorkflowResolutionFailed`, `WorkflowPlaneNotFound`, `WorkflowPlaneResolutionFailed`, `ComponentValidationFailed`, `WorkflowRenderingFailed` | `WorkflowFailed` (Argo ran it and it failed, section 3) |
-| `ReleaseBinding` | `ComponentReleaseNotFound`, `EnvironmentNotFound`, `DataPlaneNotFound`, `DataPlaneNotConfigured`, `ComponentNotFound`, `ProjectNotFound`, `InvalidReleaseConfiguration`, `RenderingFailed`, `ReleaseOwnershipConflict` | `ResourceApplyFailed`, `ResourcesNotReady`, `ResourcesDegraded` (section 4) |
+- **`WorkflowRun`**
+  - Stuck in the control plane: `WorkflowPending`, `WorkflowResolutionFailed`,
+    `WorkflowPlaneNotFound`, `WorkflowPlaneResolutionFailed`, `ComponentValidationFailed`,
+    `WorkflowRenderingFailed`.
+  - The other plane failed: `WorkflowFailed` (Argo ran it and it failed; section 3).
+- **`ReleaseBinding`**
+  - Stuck in the control plane: `ComponentReleaseNotFound`, `EnvironmentNotFound`,
+    `DataPlaneNotFound`, `DataPlaneNotConfigured`, `ComponentNotFound`, `ProjectNotFound`,
+    `InvalidReleaseConfiguration`, `RenderingFailed`, `ReleaseOwnershipConflict`.
+  - The other plane failed: `ResourceApplyFailed`, `ResourcesNotReady`, `ResourcesDegraded`
+    (section 4).
 
 **Step 3. Read the controller-manager for that resource.** Pivot on the name and the time. The id
 to follow from here on is `reconcileID`, one per reconcile loop.
@@ -241,14 +280,19 @@ to follow from here on is `reconcileID`, one per reconcile loop.
 # everything about one resource, in a time window
 kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=72h \
   | grep '"name": "<component>"' | awk '$1>="<start>" && $1<="<end>"'
+
+# only the errors
+kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h \
+  | awk -F'\t' '$2=="ERROR"'
+```
+
+Output of the first command:
+
+```
 2026-12-09T14:30:49Z  INFO  Reconciling Component  {"controller": "component", "namespace": "<org>", "name": "<component>", "reconcileID": "f6948f8f-13fb-4966-a886-88d2396658a4", "componentType": "deployment/service"}
 2026-12-09T14:30:49Z  INFO  ComponentRelease hash diff detected, creating new release  {... "reconcileID": "f6948f8f-...", "oldHash": "7c855d75d6", ...}
 2026-12-09T14:30:49Z  INFO  ComponentRelease updated to restore correct content  {... "name": "<component>-<hash>", "hash": "<hash>"}
-
-# only the errors
-kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | awk -F'\t' '$2=="ERROR"'
 ```
-
 
 Same through `occ` (needs `platformlogs:view`):
 
@@ -301,15 +345,19 @@ The one-line form for any resource:
 ```bash
 # controller -> gateway -> agent, by resource name
 NAME=<component>-<env>
-kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=6h | grep ERROR | grep "$NAME" | tail -3
-kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=6h | grep "$NAME" | jq -c '{time,requestId,planeType,method,path,statusCode}' | tail -3
-kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=6h | grep "$NAME" | tail -3
+kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=6h \
+  | grep ERROR | grep "$NAME" | tail -3
+kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=6h \
+  | grep "$NAME" | jq -c '{time,requestId,planeType,method,path,statusCode}' | tail -3
+kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=6h \
+  | grep "$NAME" | tail -3
 ```
 
 Same through `occ`:
 
 ```bash
-occ cop logs default --pod-namespace openchoreo-control-plane --container cluster-gateway --search "$NAME" --since 6h
+occ cop logs default --pod-namespace openchoreo-control-plane --container cluster-gateway \
+  --search "$NAME" --since 6h
 occ cop logs default -l openchoreo.dev/plane=dataplane --search "$NAME" --since 6h
 ```
 
@@ -344,12 +392,28 @@ The workflowrun reconciler, in order:
 
 ### 3.2 Components
 
-| Component | What it does | What failure lands here | Log format |
-|---|---|---|---|
-| `controller-manager` (control plane, `workflowrun` reconciler) | turns the WorkflowRun into an Argo Workflow on the plane; copies the result back | run never starts; conditions `WorkflowPlaneNotFound`, `WorkflowRenderingFailed`, ... | text; grep the run name, messages `created run resource`, `failed to apply rendered run resource`, `Workflow completed` |
-| `cluster-agent-workflowplane` | the plane's end of the tunnel | plane not connected; Argo API rejected the Workflow | JSON; `requestId: gw-...`, `path` contains `argoproj.io` |
-| `argo-workflow-controller` | runs the Workflow as pods | step pod failed, image pull, timeouts | `time= level= msg=` text; grep `workflow=<run>` |
-| step pods in `workflows-<org>` | checkout, build, push | the actual build error | the tool's own output; `occ workflowrun logs` reads it |
+**`controller-manager`** (on the control plane, the `workflowrun` reconciler): turns the
+WorkflowRun into an Argo Workflow on the plane and copies the result back.
+
+- Lands here: the run never starts; conditions such as `WorkflowPlaneNotFound` and
+  `WorkflowRenderingFailed`.
+- Log: text. Grep the run name. Messages: `created run resource`,
+  `failed to apply rendered run resource`, `Workflow completed`.
+
+**`cluster-agent-workflowplane`**: the plane's end of the tunnel.
+
+- Lands here: the plane is not connected; the Argo API rejected the Workflow.
+- Log: JSON. `requestId: gw-...`; `path` contains `argoproj.io`.
+
+**`argo-workflow-controller`**: runs the Workflow as pods.
+
+- Lands here: a step pod failed, an image pull failed, a timeout.
+- Log: `time= level= msg=` text. Grep `workflow=<run>`.
+
+**Step pods** in `workflows-<org>`: checkout, build, push.
+
+- Lands here: the actual build error.
+- Log: the tool's own output. `occ workflowrun logs` reads it.
 
 ### 3.3 Scenarios
 
@@ -363,31 +427,49 @@ The gateway and the agent only matter once the controller has got as far as appl
 
 ```bash
 # conditions on the run
-kubectl get workflowrun -n <org> <run> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
-# is there an Argo Workflow for it?  a missing one answers:
+kubectl get workflowrun -n <org> <run> \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+
+# is there an Argo Workflow for it?
 kubectl get workflow -n workflows-<org> <run>
-Error from server (NotFound): workflows.argoproj.io "<run>" not found
+
 # what the controller did with it
-kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h | grep '<run>'
+kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager --since=1h \
+  | grep '<run>'
+```
+
+When the Workflow is missing, the second command answers:
+
+```
+Error from server (NotFound): workflows.argoproj.io "<run>" not found
 ```
 
 What the reasons mean:
 
-| Condition reason | Controller log message | Meaning |
-|---|---|---|
-| `WorkflowResolutionFailed` (or a not-found condition) | `failed to resolve Workflow` | the component's `spec.workflow.name` points at no Workflow / ClusterWorkflow, or it could not be read |
-| `WorkflowPlaneNotFound` | `No workflow plane found for workflow` | no WorkflowPlane / ClusterWorkflowPlane for the org |
-| `WorkflowPlaneResolutionFailed` | `failed to get workflow plane` | the plane CR exists but could not be read |
-| unchanged (stays `WorkflowPending`) | `failed to get workflow plane client` | the controller could not get a client to the plane through the gateway. No condition is written for this; the log line is the only sign. Usual cause: agent not connected (S6) |
-| `ComponentValidationFailed` | | component inputs do not pass the workflow's schema |
-| `WorkflowRenderingFailed` | `failed to render workflow`, `failed to resolve externalRefs`, `failed to extract namespace from rendered resource` | template or externalRef error |
-| unchanged (stays `WorkflowPending`) | `failed to ensure prerequisite resources`, `failed to apply rendered resources`, `failed to apply rendered run resource` | the apply on the plane failed; continue to the gateway and agent as in S3 |
+- **`WorkflowResolutionFailed`** (or a not-found condition). Log: `failed to resolve Workflow`.
+  The component's `spec.workflow.name` points at no Workflow or ClusterWorkflow, or it could not
+  be read.
+- **`WorkflowPlaneNotFound`**. Log: `No workflow plane found for workflow`. There is no
+  WorkflowPlane or ClusterWorkflowPlane for the org.
+- **`WorkflowPlaneResolutionFailed`**. Log: `failed to get workflow plane`. The plane CR exists
+  but could not be read.
+- **No condition; stays `WorkflowPending`**. Log: `failed to get workflow plane client`. The
+  controller could not get a client to the plane through the gateway. The log line is the only
+  sign. Usual cause: the agent is not connected (S6).
+- **`ComponentValidationFailed`**. The component inputs do not pass the workflow's schema.
+- **`WorkflowRenderingFailed`**. Log: `failed to render workflow`,
+  `failed to resolve externalRefs` or `failed to extract namespace from rendered resource`. A
+  template or externalRef error.
+- **No condition; stays `WorkflowPending`**. Log: `failed to ensure prerequisite resources`,
+  `failed to apply rendered resources` or `failed to apply rendered run resource`. The apply on
+  the plane failed; continue to the gateway and the agent as in S3.
 
 Same through `occ`:
 
 ```bash
 occ workflowrun get <run> -n <org>
-occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search <run> --since 1h
+occ cop logs default --pod-namespace openchoreo-control-plane --container manager \
+  --search <run> --since 1h
 ```
 
 #### S5. The build runs and fails
@@ -446,9 +528,10 @@ NAME                                                   READY   STATUS      RESTA
 The step's own output is in the `main` container of the failed pod:
 
 ```bash
-# (the two Argo side containers init/wait only say "Main container completed")
+# the two Argo side containers, init and wait, only say "Main container completed"
 kubectl logs -n workflows-<org> <run>-build-image-<hash> -c main --tail=50
-# the same, without a kubeconfig (needs workflowrun:view)
+
+# the same without a kubeconfig (needs workflowrun:view)
 occ workflowrun logs <run> -n <org>
 ```
 
@@ -470,22 +553,32 @@ Then the cluster-gateway.
 ```bash
 # the control plane's view
 kubectl get clusterworkflowplane default -o jsonpath='{.status.agentConnection}{"\n"}'
+
 # the plane's view: is the agent running, did it restart?
 kubectl get pods -n openchoreo-workflow-plane
-kubectl logs -n openchoreo-workflow-plane deploy/cluster-agent-workflowplane --since=1h | grep -i -E 'connect|GOAWAY|failed'
+kubectl logs -n openchoreo-workflow-plane deploy/cluster-agent-workflowplane --since=1h \
+  | grep -i -E 'connect|GOAWAY|failed'
+
 # the hub's view
-kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=1h | grep -i -E 'registered|unregistered|rejected'
+kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=1h \
+  | grep -i -E 'registered|unregistered|rejected'
 ```
 
+What the messages mean. On the agent:
 
-| Side | Message | Meaning |
-|---|---|---|
-| agent | `connecting to control plane` ... `connected to control plane` | normal start |
-| agent | `connection failed` / `connection lost, reconnecting` | gateway unreachable: URL, TLS, network policy |
-| agent | `received GOAWAY from gateway, reconnecting` | gateway restarted or drained; normal during an upgrade |
-| gateway | `agent registered` / `agent unregistered` | normal connect / disconnect |
-| gateway | `connection rejected: missing planeType parameter`, `invalid planeType` | agent misconfigured |
-| gateway | `no CRs found for connecting agent` | the plane CR the agent claims does not exist in the control plane |
+- `connecting to control plane`, then `connected to control plane`: a normal start.
+- `connection failed`, `connection lost, reconnecting`: the gateway is unreachable. Check the
+  URL, TLS, network policy.
+- `received GOAWAY from gateway, reconnecting`: the gateway restarted or drained. Normal during
+  an upgrade.
+
+On the gateway:
+
+- `agent registered`, `agent unregistered`: a normal connect and disconnect.
+- `connection rejected: missing planeType parameter`, `invalid planeType`: the agent is
+  misconfigured.
+- `no CRs found for connecting agent`: the plane CR the agent claims does not exist in the
+  control plane.
 
 **Usual causes:** the agent's gateway URL or CA is wrong after a reinstall, the plane CR was
 deleted or renamed, the gateway pod restarted (agents reconnect on their own).
@@ -504,18 +597,39 @@ The data-plane namespace for a component is found by labels, not by name. The ha
 not predictable:
 
 ```bash
-kubectl get ns -l openchoreo.dev/namespace=<org>,openchoreo.dev/project=<project>,openchoreo.dev/environment=<env> -o name
+kubectl get ns -o name \
+  -l openchoreo.dev/namespace=<org>,openchoreo.dev/project=<project>,openchoreo.dev/environment=<env>
+```
+
+Output:
+
+```
 namespace/dp-<org>-<project>-<env>-<hash>
 ```
 
 ### 4.2 Components
 
-| Component | What it does | What failure lands here | Log format |
-|---|---|---|---|
-| `controller-manager` (control plane, `releasebinding` and `renderedrelease` reconcilers) | renders and applies; watches health | `RenderingFailed`, `ResourceApplyFailed`, `ResourcesDegraded` | text; messages `Failed to apply resources to target plane`, `Reconciler error`, `Successfully applied the Release resources to the target plane` |
-| `cluster-agent-dataplane` | the plane's end of the tunnel | plane not connected; the plane's API rejected a resource | JSON; `requestId: gw-...` |
-| the workload itself (Deployment, pods) | runs the app | `ImagePullBackOff`, crash loops, failing probes, app errors | whatever the app writes |
-| `gateway-default` on the data plane | public endpoint of the app | 404 / 503 on the app URL | Envoy text; access logging off by default |
+**`controller-manager`** (on the control plane, the `releasebinding` and `renderedrelease`
+reconcilers): renders and applies the release, then watches its health.
+
+- Lands here: `RenderingFailed`, `ResourceApplyFailed`, `ResourcesDegraded`.
+- Log: text. Messages: `Failed to apply resources to target plane`, `Reconciler error`,
+  `Successfully applied the Release resources to the target plane`.
+
+**`cluster-agent-dataplane`**: the plane's end of the tunnel.
+
+- Lands here: the plane is not connected; the plane's API rejected a resource.
+- Log: JSON. `requestId: gw-...`.
+
+**The workload itself** (Deployment, pods): runs the app.
+
+- Lands here: `ImagePullBackOff`, crash loops, failing probes, app errors.
+- Log: whatever the app writes.
+
+**`gateway-default`** on the data plane: the public endpoint of the app.
+
+- Lands here: 404 or 503 on the app URL.
+- Log: Envoy text. Access logging is off by default.
 
 ### 4.3 Scenarios
 
@@ -558,7 +672,8 @@ Same through `occ`:
 
 ```bash
 occ releasebinding get <component>-<env> -n <org>
-occ cop logs default --pod-namespace openchoreo-control-plane --container manager --search <component>-<env> --level ERROR --since 1h
+occ cop logs default --pod-namespace openchoreo-control-plane --container manager \
+  --search <component>-<env> --level ERROR --since 1h
 ```
 
 **Usual causes:** a CRD or namespace missing on the data plane, RBAC of the agent's service
@@ -600,15 +715,21 @@ the app is up but on the old version, and the rollout is stuck. From here it is 
 Kubernetes work:
 
 ```bash
+# why the new pod is not running
 kubectl describe pod -n $NS <deployment>-75c4889596-9mdkj | grep -A3 -i 'failed\|back-off'
-kubectl logs -n $NS <deployment>-74cbb9dfb7-wln56 --tail=50     # the running one
-kubectl logs -n $NS <pod> --previous --tail=50                                           # after a crash loop
+
+# the pod that is still serving
+kubectl logs -n $NS <deployment>-74cbb9dfb7-wln56 --tail=50
+
+# after a crash loop: the previous container's output
+kubectl logs -n $NS <pod> --previous --tail=50
 ```
 
 Same through `occ`. The data-plane pods carry labels for the component, so platform logs can be
-filtered by them; read the labels first with `kubectl get pod -n $NS <pod> -o jsonpath='{.metadata.labels}'`.
+filtered by them. Read the labels first:
 
 ```bash
+kubectl get pod -n $NS <pod> -o jsonpath='{.metadata.labels}'
 occ cop logs default --pod-namespace $NS --since 1h --level ERROR
 ```
 
@@ -635,7 +756,15 @@ the route exists but the Service has no ready endpoints (back to S8).
 
 #### A plane shows "not connected"
 
-Same as S6 with the data-plane names: `kubectl get clusterdataplane <name> -o jsonpath='{.status.agentConnection}'`,
-`kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane`, and the cluster-gateway.
+Same as S6, with the data-plane names:
+
+```bash
+kubectl get clusterdataplane <name> -o jsonpath='{.status.agentConnection}{"\n"}'
+kubectl get pods -n openchoreo-data-plane
+kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=1h \
+  | grep -i -E 'connect|GOAWAY|failed'
+```
+
+Then the cluster-gateway, as in S6.
 
 ---

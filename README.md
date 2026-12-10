@@ -18,12 +18,15 @@ docs/
     images/            the rendered SVGs that the guides embed
 ```
 
-The guides embed rendered SVGs instead of Mermaid code blocks. GitHub's in-page Mermaid
-renderer sizes the boxes from the browser's text measurement, and in some browsers that
-measurement is wrong and the text in every box is cut off. A rendered SVG looks the same
-everywhere. To change a diagram, edit the `.mmd` file, render it again with Mermaid 11.17.2
-(or newer) and `diagrams/config.json` (plain SVG text labels, no HTML labels), and commit both
-files.
+Diagrams are committed as rendered SVGs, not as Mermaid code blocks. GitHub's in-page Mermaid
+renderer sizes each box from the browser's text measurement, and in some browsers that comes
+back wrong and the text is cut off; a rendered SVG looks the same everywhere.
+
+To change a diagram:
+
+1. edit the `.mmd` file in `diagrams/`;
+2. render it with Mermaid 11.17.2 or newer and `diagrams/config.json` (plain SVG text labels);
+3. commit the `.mmd` and the `.svg` together.
 
 Planned, not yet present: `skills/` for agent-skill packaging of the guides.
 

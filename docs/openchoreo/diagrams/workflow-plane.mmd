@@ -1,0 +1,20 @@
+flowchart TB
+    subgraph cp["Control plane"]
+        api["openchoreo-api<br/>POST .../workflowruns"]
+        wr[("WorkflowRun CR")]
+        cm["controller-manager<br/>workflowrun reconciler<br/>steps 1 to 6 below"]
+        gw["cluster-gateway<br/>gw-id per call"]
+    end
+
+    subgraph wp["Workflow plane"]
+        agent["cluster-agent-workflowplane"]
+        k8s[("Kubernetes API<br/>of the workflow plane")]
+        argowf["Argo Workflow (run)<br/>ns workflows-(org)"]
+        pods["pods<br/>(run)-checkout-(hash)<br/>(run)-build-image-(hash)"]
+        argoctl["argo-workflow-controller<br/>runs the pods<br/>sets Workflow.status"]
+    end
+
+    api --> wr -. "watches" .-> cm
+    cm --> gw -. "tunnel" .-> agent --> k8s --> argowf
+    argoctl --> argowf
+    argoctl --> pods

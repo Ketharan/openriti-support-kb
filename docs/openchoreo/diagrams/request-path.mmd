@@ -1,0 +1,29 @@
+flowchart TB
+    user(["user: portal or occ"])
+
+    subgraph cp["Control plane"]
+        envoy["gateway-default<br/>Envoy, public entry"]
+        api["openchoreo-api<br/>token, permission, writes CR<br/>ACCESS-LOG, AUDIT-LOG"]
+        k8s[("Kubernetes API<br/>the CR and its conditions")]
+        cm["controller-manager<br/>watches CR, renders<br/>sets status"]
+        gw["cluster-gateway<br/>hub for plane agents<br/>gw-id per call"]
+    end
+
+    subgraph wp["Workflow plane"]
+        wagent["cluster-agent-workflowplane"]
+        argo["Argo Workflow, build pods<br/>ns workflows-(org)"]
+    end
+
+    subgraph dp["Data plane"]
+        dagent["cluster-agent-dataplane"]
+        work["Deployment, Service, HTTPRoute<br/>ns dp-(org)-(project)-(env)-(hash)"]
+    end
+
+    user --> envoy --> api
+    api -- "writes" --> k8s
+    k8s -. "watches" .-> cm
+    cm -- "apply on plane X" --> gw
+    wagent -- "dials in" --> gw
+    dagent -- "dials in" --> gw
+    gw -. "tunnel, gw-id" .-> wagent --> argo
+    gw -. "tunnel, gw-id" .-> dagent --> work

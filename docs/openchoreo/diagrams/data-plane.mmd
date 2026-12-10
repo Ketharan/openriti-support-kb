@@ -1,0 +1,18 @@
+flowchart TB
+    subgraph cp["Control plane"]
+        comp["Component"] --> crel["ComponentRelease<br/>the rendered component"]
+        rb["ReleaseBinding<br/>one per environment<br/>made by deploy or promote"]
+        cm["controller-manager<br/>releasebinding reconciler: render<br/>renderedrelease reconciler: apply, watch"]
+        gw["cluster-gateway<br/>gw-id per call"]
+    end
+
+    subgraph dp["Data plane"]
+        agent["cluster-agent-dataplane"]
+        k8s[("Kubernetes API<br/>of the data plane")]
+        res["ns dp-(org)-(project)-(env)-(hash)<br/>Deployment, Service, HTTPRoute,<br/>ConfigMap, AgentgatewayBackend"]
+        envoy["gateway-default, Envoy<br/>the app's public endpoint"]
+    end
+
+    crel --> rb -. "watches" .-> cm
+    cm --> gw -. "tunnel" .-> agent --> k8s --> res
+    envoy --> res

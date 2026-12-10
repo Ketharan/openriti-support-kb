@@ -19,30 +19,30 @@ were replaced.
 
 ## Contents
 
-- [0. The big picture](#0-the-big-picture)
-  - [0.1 How a request moves through the planes](#01-how-a-request-moves-through-the-planes)
-  - [0.2 Which log answers which question](#02-which-log-answers-which-question)
-  - [0.3 The two tools](#03-the-two-tools)
-- [1. Control plane](#1-control-plane)
-  - [1.1 Diagram](#11-diagram)
-  - [1.2 Components and the failures that land in their logs](#12-components-and-the-failures-that-land-in-their-logs)
-  - [1.3 Finding the request in the API server](#13-finding-the-request-in-the-api-server)
-  - [1.4 Scenarios](#14-scenarios)
+- [1. The big picture](#1-the-big-picture)
+  - [1.1 How a request moves through the planes](#11-how-a-request-moves-through-the-planes)
+  - [1.2 Which log answers which question](#12-which-log-answers-which-question)
+  - [1.3 The two tools](#13-the-two-tools)
+- [2. Control plane](#2-control-plane)
+  - [2.1 Diagram](#21-diagram)
+  - [2.2 Components and the failures that land in their logs](#22-components-and-the-failures-that-land-in-their-logs)
+  - [2.3 Finding the request in the API server](#23-finding-the-request-in-the-api-server)
+  - [2.4 Scenarios](#24-scenarios)
     - [S1. The API server rejected the request](#s1-the-api-server-rejected-the-request)
     - [S2. The API accepted the request, but nothing happened](#s2-the-api-accepted-the-request-but-nothing-happened)
     - [S3. The controller tried, but the other plane said no](#s3-the-controller-tried-but-the-other-plane-said-no)
-  - [1.5 Filtering the same thing in the portal](#15-filtering-the-same-thing-in-the-portal)
-- [2. Workflow plane](#2-workflow-plane)
-  - [2.1 Diagram](#21-diagram)
-  - [2.2 Components](#22-components)
-  - [2.3 Scenarios](#23-scenarios)
-    - [S4. WorkflowRun exists, but no Argo Workflow appears](#s4-workflowrun-exists-but-no-argo-workflow-appears)
-    - [S5. The build runs and fails](#s5-the-build-runs-and-fails)
-    - [S6. The workflow plane is not connected](#s6-the-workflow-plane-is-not-connected)
-- [3. Data plane](#3-data-plane)
+  - [2.5 Filtering the same thing in the portal](#25-filtering-the-same-thing-in-the-portal)
+- [3. Workflow plane](#3-workflow-plane)
   - [3.1 Diagram](#31-diagram)
   - [3.2 Components](#32-components)
   - [3.3 Scenarios](#33-scenarios)
+    - [S4. WorkflowRun exists, but no Argo Workflow appears](#s4-workflowrun-exists-but-no-argo-workflow-appears)
+    - [S5. The build runs and fails](#s5-the-build-runs-and-fails)
+    - [S6. The workflow plane is not connected](#s6-the-workflow-plane-is-not-connected)
+- [4. Data plane](#4-data-plane)
+  - [4.1 Diagram](#41-diagram)
+  - [4.2 Components](#42-components)
+  - [4.3 Scenarios](#43-scenarios)
     - [S7. Deployment fails to apply (`ResourceApplyFailed`)](#s7-deployment-fails-to-apply-resourceapplyfailed)
     - [S8. Applied, but the workload is not healthy (`ResourcesDegraded`)](#s8-applied-but-the-workload-is-not-healthy-resourcesdegraded)
     - [S9. Endpoint not reachable](#s9-endpoint-not-reachable)
@@ -50,9 +50,9 @@ were replaced.
 
 ---
 
-## 0. The big picture
+## 1. The big picture
 
-### 0.1 How a request moves through the planes
+### 1.1 How a request moves through the planes
 
 Every action a user takes in the portal or with `occ` follows the same path. The API server is the
 front door. It checks the token and the permission, then writes a custom resource (CR). The
@@ -105,22 +105,22 @@ Three things about this picture matter for troubleshooting:
    opens the connection to the cluster-gateway. If a plane is "not connected", look at the agent on
    that plane and at the cluster-gateway, in that order.
 
-### 0.2 Which log answers which question
+### 1.2 Which log answers which question
 
 | The question | Where the answer is | Section |
 |---|---|---|
-| Was the request accepted? What status came back? | `openchoreo-api` access log | 1.3 |
-| Who did what, and was it allowed? | audit log (`occ auditlogs`, portal Audit Logs page) | 1.3 |
-| Request accepted, but nothing happened | the CR's `status.conditions`, then `controller-manager` | 1.4 S2 |
-| Controller tried, but the other plane said no | `controller-manager` ERROR, then `cluster-gateway`, then the agent | 1.4 S3 |
-| Build created but no Argo Workflow / build never starts | `WorkflowRun` conditions, `controller-manager`, workflow-plane agent | 2.3 |
-| Build runs but fails | Argo `Workflow` status, step logs (`occ workflowrun logs`) | 2.3 S5 |
-| Deployment shows an error / pod not healthy | `ReleaseBinding` conditions, `controller-manager`, data-plane agent, the pod | 3.3 |
-| A plane shows "not connected" | the plane's `cluster-agent-*`, then `cluster-gateway` | 2.3 S6, 3.3 S9 |
+| Was the request accepted? What status came back? | `openchoreo-api` access log | 2.3 |
+| Who did what, and was it allowed? | audit log (`occ auditlogs`, portal Audit Logs page) | 2.3 |
+| Request accepted, but nothing happened | the CR's `status.conditions`, then `controller-manager` | 2.4 S2 |
+| Controller tried, but the other plane said no | `controller-manager` ERROR, then `cluster-gateway`, then the agent | 2.4 S3 |
+| Build created but no Argo Workflow / build never starts | `WorkflowRun` conditions, `controller-manager`, workflow-plane agent | 3.3 |
+| Build runs but fails | Argo `Workflow` status, step logs (`occ workflowrun logs`) | 3.3 S5 |
+| Deployment shows an error / pod not healthy | `ReleaseBinding` conditions, `controller-manager`, data-plane agent, the pod | 4.3 |
+| A plane shows "not connected" | the plane's `cluster-agent-*`, then `cluster-gateway` | 3.3 S6, 4.3 S9 |
 | Portal shows old data after a change | `event-forwarder`, then `backstage` | not covered yet |
 | Platform Logs / Audit Logs page is empty | observability plane: `fluent-bit` config, `observer` | not covered yet |
 
-### 0.3 The two tools
+### 1.3 The two tools
 
 **`occ`** works from any laptop with a login. Two commands give logs:
 
@@ -149,9 +149,9 @@ Confirm them on your installation with `kubectl get deploy -A`.
 
 ---
 
-## 1. Control plane
+## 2. Control plane
 
-### 1.1 Diagram
+### 2.1 Diagram
 
 ```mermaid
 flowchart TB
@@ -179,7 +179,7 @@ flowchart TB
 The Envoy gateway and the cluster-gateway are different things. The first one is the public entry.
 The second one is the hub for the plane agents. When someone says "the gateway" ask which one.
 
-### 1.2 Components and the failures that land in their logs
+### 2.2 Components and the failures that land in their logs
 
 | Component | What it does | What failure lands here | Log format and the field to grep |
 |---|---|---|---|
@@ -190,7 +190,7 @@ The second one is the hub for the plane agents. When someone says "the gateway" 
 | `backstage` | the portal | portal page errors | JSON (winston). `level`, `message`, `status`. No request id |
 
 
-### 1.3 Finding the request in the API server
+### 2.3 Finding the request in the API server
 
 Start here for any "I clicked and got an error" report. We need three things from the user: roughly
 when, what they did (the page or the `occ` command), and who they were logged in as.
@@ -224,7 +224,7 @@ RID=63f6e333-286c-4ac2-9550-4a0a74ccdd28
 kubectl logs -n openchoreo-control-plane deploy/openchoreo-api -c api-server --since=24h | grep "$RID"
 ```
 
-### 1.4 Scenarios
+### 2.4 Scenarios
 
 Each scenario has the same shape: what the user sees, where to look first, the commands, what the
 log looks like, and the usual causes.
@@ -234,7 +234,7 @@ log looks like, and the usual causes.
 **User sees:** an error straight away. In the portal a red toast; with `occ` a message such as
 `You do not have permission to perform this operation` or `Workflow not found`.
 
-**Where to look first:** the API access log (section 1.3, step 1). Nothing was written, so the
+**Where to look first:** the API access log (section 2.3, step 1). Nothing was written, so the
 controller-manager, the cluster-gateway and the other planes have nothing about it.
 
 **What the status code means for a build trigger** (`POST .../workflowruns`):
@@ -278,8 +278,8 @@ The reasons the controllers can write (from `controller_conditions.go` at `v1.3.
 
 | CR | Reasons that mean "stuck in the control plane" | Reasons that mean "the other plane failed" |
 |---|---|---|
-| `WorkflowRun` | `WorkflowPending`, `WorkflowResolutionFailed`, `WorkflowPlaneNotFound`, `WorkflowPlaneResolutionFailed`, `ComponentValidationFailed`, `WorkflowRenderingFailed` | `WorkflowFailed` (Argo ran it and it failed, section 2) |
-| `ReleaseBinding` | `ComponentReleaseNotFound`, `EnvironmentNotFound`, `DataPlaneNotFound`, `DataPlaneNotConfigured`, `ComponentNotFound`, `ProjectNotFound`, `InvalidReleaseConfiguration`, `RenderingFailed`, `ReleaseOwnershipConflict` | `ResourceApplyFailed`, `ResourcesNotReady`, `ResourcesDegraded` (section 3) |
+| `WorkflowRun` | `WorkflowPending`, `WorkflowResolutionFailed`, `WorkflowPlaneNotFound`, `WorkflowPlaneResolutionFailed`, `ComponentValidationFailed`, `WorkflowRenderingFailed` | `WorkflowFailed` (Argo ran it and it failed, section 3) |
+| `ReleaseBinding` | `ComponentReleaseNotFound`, `EnvironmentNotFound`, `DataPlaneNotFound`, `DataPlaneNotConfigured`, `ComponentNotFound`, `ProjectNotFound`, `InvalidReleaseConfiguration`, `RenderingFailed`, `ReleaseOwnershipConflict` | `ResourceApplyFailed`, `ResourcesNotReady`, `ResourcesDegraded` (section 4) |
 
 **Step 3. Read the controller-manager for that resource.** Pivot on the name and the time. The id
 to follow from here on is `reconcileID`, one per reconcile loop.
@@ -364,7 +364,7 @@ occ cop logs default -l openchoreo.dev/plane=dataplane --search "$NAME" --since 
 connected (then the controller error says so and the gateway has no `HTTP proxy request received`
 line for it), a namespace on the plane that does not exist yet.
 
-### 1.5 Filtering the same thing in the portal
+### 2.5 Filtering the same thing in the portal
 
 Left for the portal walkthrough. The fields to filter on are the ones above: `request_id` and
 `path` for the API server, resource `name` and `reconcileID` for the controller-manager,
@@ -372,9 +372,9 @@ Left for the portal walkthrough. The fields to filter on are the ones above: `re
 
 ---
 
-## 2. Workflow plane
+## 3. Workflow plane
 
-### 2.1 Diagram
+### 3.1 Diagram
 
 ```mermaid
 flowchart LR
@@ -399,7 +399,7 @@ flowchart LR
     argoctl --> pods
 ```
 
-### 2.2 Components
+### 3.2 Components
 
 | Component | What it does | What failure lands here | Log format |
 |---|---|---|---|
@@ -408,7 +408,7 @@ flowchart LR
 | `argo-workflow-controller` | runs the Workflow as pods | step pod failed, image pull, timeouts | `time= level= msg=` text; grep `workflow=<run>` |
 | step pods in `workflows-<org>` | checkout, build, push | the actual build error | the tool's own output; `occ workflowrun logs` reads it |
 
-### 2.3 Scenarios
+### 3.3 Scenarios
 
 #### S4. WorkflowRun exists, but no Argo Workflow appears
 
@@ -549,9 +549,9 @@ deleted or renamed, the gateway pod restarted (agents reconnect on their own).
 
 ---
 
-## 3. Data plane
+## 4. Data plane
 
-### 3.1 Diagram
+### 4.1 Diagram
 
 ```mermaid
 flowchart LR
@@ -582,7 +582,7 @@ kubectl get ns -l openchoreo.dev/namespace=<org>,openchoreo.dev/project=<project
 namespace/dp-<org>-<project>-<env>-<hash>
 ```
 
-### 3.2 Components
+### 4.2 Components
 
 | Component | What it does | What failure lands here | Log format |
 |---|---|---|---|
@@ -591,7 +591,7 @@ namespace/dp-<org>-<project>-<env>-<hash>
 | the workload itself (Deployment, pods) | runs the app | `ImagePullBackOff`, crash loops, failing probes, app errors | whatever the app writes |
 | `gateway-default` on the data plane | public endpoint of the app | 404 / 503 on the app URL | Envoy text; access logging off by default |
 
-### 3.3 Scenarios
+### 4.3 Scenarios
 
 #### S7. Deployment fails to apply (`ResourceApplyFailed`)
 
@@ -626,7 +626,7 @@ Reading: `ReleaseSynced=True` means the control plane did its part. The apply of
 the project's production namespace failed because that namespace does not exist on the data plane.
 The namespace is created by the project-level RenderedRelease (the namespace carries the label
 `openchoreo.dev/rendered-release-name: p-<project>-<env>-<hash>`), so the next thing to check is
-that project release. The agent's side of the call is found the same way as in S3 (section 1.4).
+that project release. The agent's side of the call is found the same way as in S3 (section 2.4).
 
 Same through `occ`:
 

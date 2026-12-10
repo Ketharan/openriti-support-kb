@@ -1,2 +1,26 @@
-# openriti-support-kb
-OpenRiti: troubleshooting runbooks and knowledge base for OpenChoreo 1.3.x support engineers
+# OpenRiti: OpenChoreo support knowledge base
+
+Reference material for OpenChoreo support engineers. Today it is one troubleshooting guide; the
+directory layout leaves room for more guides and, later, for packaging them as agent skills.
+
+## Contents
+
+| Path | What it is |
+|---|---|
+| [docs/openchoreo/troubleshooting-guide.md](docs/openchoreo/troubleshooting-guide.md) | How the control, workflow and data planes work, and the `occ` and `kubectl` commands to find the cause of a failure in each. OpenChoreo 1.3.x. |
+
+## Layout
+
+```
+docs/
+  openchoreo/        guides about OpenChoreo, one topic per file
+```
+
+Planned, not yet present: `skills/` for agent-skill packaging of the guides.
+
+## Conventions
+
+- Kubernetes namespaces in the guide are `openchoreo-control-plane`, `openchoreo-workflow-plane`,
+  `openchoreo-data-plane`. The OpenChoreo namespace (the org unit) in the examples is `boutique`.
+- `(run)` next to a command means it was run on a live 1.3.4 installation and the output shown is
+  real, trimmed. Example names and ids come from that installation; replace them with yours.

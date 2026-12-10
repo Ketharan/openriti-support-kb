@@ -17,6 +17,37 @@ Kubernetes namespaces (`openchoreo-control-plane`, `openchoreo-workflow-plane`, 
 different from the OpenChoreo namespace `<org>`. Example output keeps real timestamps and ids; only the names
 were replaced.
 
+## Contents
+
+- [0. The big picture](#0-the-big-picture)
+  - [0.1 How a request moves through the planes](#01-how-a-request-moves-through-the-planes)
+  - [0.2 Which log answers which question](#02-which-log-answers-which-question)
+  - [0.3 The two tools](#03-the-two-tools)
+- [1. Control plane](#1-control-plane)
+  - [1.1 Diagram](#11-diagram)
+  - [1.2 Components and the failures that land in their logs](#12-components-and-the-failures-that-land-in-their-logs)
+  - [1.3 Finding the request in the API server](#13-finding-the-request-in-the-api-server)
+  - [1.4 Scenarios](#14-scenarios)
+    - [S1. The API server rejected the request](#s1-the-api-server-rejected-the-request)
+    - [S2. The API accepted the request, but nothing happened](#s2-the-api-accepted-the-request-but-nothing-happened)
+    - [S3. The controller tried, but the other plane said no](#s3-the-controller-tried-but-the-other-plane-said-no)
+  - [1.5 Filtering the same thing in the portal](#15-filtering-the-same-thing-in-the-portal)
+- [2. Workflow plane](#2-workflow-plane)
+  - [2.1 Diagram](#21-diagram)
+  - [2.2 Components](#22-components)
+  - [2.3 Scenarios](#23-scenarios)
+    - [S4. WorkflowRun exists, but no Argo Workflow appears](#s4-workflowrun-exists-but-no-argo-workflow-appears)
+    - [S5. The build runs and fails](#s5-the-build-runs-and-fails)
+    - [S6. The workflow plane is not connected](#s6-the-workflow-plane-is-not-connected)
+- [3. Data plane](#3-data-plane)
+  - [3.1 Diagram](#31-diagram)
+  - [3.2 Components](#32-components)
+  - [3.3 Scenarios](#33-scenarios)
+    - [S7. Deployment fails to apply (`ResourceApplyFailed`)](#s7-deployment-fails-to-apply-resourceapplyfailed)
+    - [S8. Applied, but the workload is not healthy (`ResourcesDegraded`)](#s8-applied-but-the-workload-is-not-healthy-resourcesdegraded)
+    - [S9. Endpoint not reachable](#s9-endpoint-not-reachable)
+    - [A plane shows "not connected"](#a-plane-shows-not-connected)
+
 ---
 
 ## 0. The big picture
@@ -28,33 +59,36 @@ front door. It checks the token and the permission, then writes a custom resourc
 controller-manager watches that CR and does the real work. When the work has to happen on another
 plane, the controller-manager sends it through the cluster-gateway to the agent that runs on that plane.
 
-```
-  user (portal / occ)
-        |
-        v
-  [Envoy public gateway]  gateway-default            . . . . . . . . . . . . . . . . . . CONTROL PLANE
-        |                                                                                  namespace
-        v                                                                        openchoreo-control-plane
-  [openchoreo-api]  checks token + permission, writes the CR, logs ACCESS-LOG / AUDIT-LOG
-        |
-        |  writes CR (Component, WorkflowRun, ReleaseBinding, ...)
-        v
-  [Kubernetes API of the control plane]  <--- the CR and its status.conditions live here
-        ^
-        |  watches the CR, renders, updates status
-  [controller-manager]
-        |
-        |  "apply these resources on plane X"
-        v
-  [cluster-gateway]  hub; agents connect to it from the other planes
-        |                                      |
-        |  tunnel (requestId gw-...)           |  tunnel (requestId gw-...)
-        v                                      v
-  [cluster-agent-workflowplane]            [cluster-agent-dataplane]           . . . OTHER PLANES
-        |                                      |
-        v                                      v
-  Argo Workflow -> build pods               Deployments, Services, HTTPRoutes, ...
-  (namespace workflows-<org>)               (namespace dp-<org>-<project>-<env>-<hash>)
+```mermaid
+flowchart TB
+    user(["User: portal or occ"])
+
+    subgraph cp["Control plane (namespace openchoreo-control-plane)"]
+        envoy["gateway-default<br/>Envoy public gateway"]
+        api["openchoreo-api<br/>checks token and permission<br/>writes the CR<br/>logs ACCESS-LOG and AUDIT-LOG"]
+        k8s[("Kubernetes API<br/>the CR and its status.conditions")]
+        cm["controller-manager<br/>watches the CR, renders, sets status"]
+        gw["cluster-gateway<br/>hub for the plane agents<br/>one gw-id per call"]
+    end
+
+    subgraph wp["Workflow plane (namespace openchoreo-workflow-plane)"]
+        wagent["cluster-agent-workflowplane"]
+        argo["Argo Workflow and build pods<br/>namespace workflows-(org)"]
+    end
+
+    subgraph dp["Data plane (namespace openchoreo-data-plane)"]
+        dagent["cluster-agent-dataplane"]
+        work["Deployments, Services, HTTPRoutes<br/>namespace dp-(org)-(project)-(env)-(hash)"]
+    end
+
+    user --> envoy --> api
+    api -- "writes CR" --> k8s
+    k8s -. "watches" .-> cm
+    cm -- "apply these resources on plane X" --> gw
+    wagent -- "dials in" --> gw
+    dagent -- "dials in" --> gw
+    gw -. "tunnel, requestId gw-..." .-> wagent --> argo
+    gw -. "tunnel, requestId gw-..." .-> dagent --> work
 ```
 
 Three things about this picture matter for troubleshooting:
@@ -119,42 +153,27 @@ Confirm them on your installation with `kubectl get deploy -A`.
 
 ### 1.1 Diagram
 
-```
-                     +---------------------------------------------------------------+
-  portal / occ ----> | gateway-default (Envoy)                                        |
-                     |   TLS, routing to api./console./thunder. hosts                 |
-                     |   no access log by default, replaces any client X-Request-ID   |
-                     +------------------------------+--------------------------------+
-                                                    |
-                                                    v
-                     +---------------------------------------------------------------+
-                     | openchoreo-api  (container api-server)                        |
-                     |   1. validate token (Thunder JWKS)                             |
-                     |   2. check permission (authz roles + bindings)                 |
-                     |   3. validate body, write/read the CR                          |
-                     |   logs: ACCESS-LOG (every call), AUDIT-LOG (every write)       |
-                     +------------------------------+--------------------------------+
-                                                    |  CR written
-                                                    v
-                     +---------------------------------------------------------------+
-                     | controller-manager  (container manager)                       |
-                     |   one reconciler per CR kind: component, componentrelease,    |
-                     |   releasebinding, renderedrelease, workflowrun, ...           |
-                     |   renders templates, sets status.conditions                   |
-                     +------------------------------+--------------------------------+
-                                                    |  apply on plane X
-                                                    v
-                     +---------------------------------------------------------------+
-                     | cluster-gateway                                               |
-                     |   holds the connections from every plane agent                |
-                     |   proxies k8s calls to them, one gw-<id> per call             |
-                     +---------------------------------------------------------------+
-                                        ^                       ^
-                              agent on workflow plane     agent on data plane
+```mermaid
+flowchart TB
+    user(["portal / occ"])
+    envoy["gateway-default (Envoy)<br/>TLS, routes api. / console. / thunder. hosts<br/>no access log by default<br/>replaces any client X-Request-ID"]
+    api["openchoreo-api (container api-server)<br/>1. validate token (Thunder JWKS)<br/>2. check permission (authz roles and bindings)<br/>3. validate body, write or read the CR<br/>logs: ACCESS-LOG every call, AUDIT-LOG every write"]
+    cm["controller-manager (container manager)<br/>one reconciler per CR kind: component, componentrelease,<br/>releasebinding, renderedrelease, workflowrun, ...<br/>renders templates, sets status.conditions"]
+    gw["cluster-gateway<br/>holds the connections from every plane agent<br/>proxies k8s calls to them, one gw-id per call"]
+    wagent(["agent on the workflow plane"])
+    dagent(["agent on the data plane"])
 
-  also in the control plane:  event-forwarder (CR change -> webhook -> backstage)
-                              backstage (the portal)
-                              kgateway (controller that configures gateway-default)
+    user --> envoy --> api
+    api -- "CR written" --> cm
+    cm -- "apply on plane X" --> gw
+    wagent -. "dials in" .-> gw
+    dagent -. "dials in" .-> gw
+
+    subgraph also["Also in the control plane"]
+        ef["event-forwarder<br/>CR change -> webhook -> backstage"]
+        bs["backstage<br/>the portal"]
+        kg["kgateway<br/>configures gateway-default"]
+    end
 ```
 
 The Envoy gateway and the cluster-gateway are different things. The first one is the public entry.
@@ -296,6 +315,9 @@ it arriving and what the plane's Kubernetes API answered.
 
 Example: a deployment whose resources the data plane rejects.
 
+<details>
+<summary>Example output (click to expand)</summary>
+
 ```
 $ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -311,6 +333,8 @@ $ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=3h | g
 $ kubectl logs -n openchoreo-data-plane deploy/cluster-agent-dataplane --since=2h | grep <component>-<env> | tail -1
 {"time":"2026-12-09T16:47:20.131035082Z","level":"INFO","msg":"agent routing request to backend","component":"router","requestId":"gw-8bf2c69faa0b9f3f","target":"k8s","method":"PATCH","path":"...","url":"https://10.43.0.1:443/apis/agentgateway.dev/v1alpha1/..."}
 ```
+
+</details>
 
 How to read it: the controller wanted to apply an `AgentgatewayBackend`. The call went through the
 cluster-gateway as `gw-8bf2c69faa0b9f3f`, the data-plane agent passed it to the data plane's
@@ -352,23 +376,27 @@ Left for the portal walkthrough. The fields to filter on are the ones above: `re
 
 ### 2.1 Diagram
 
-```
-  CONTROL PLANE                                        WORKFLOW PLANE  (namespace openchoreo-workflow-plane)
+```mermaid
+flowchart LR
+    subgraph cp["Control plane"]
+        api["openchoreo-api<br/>POST .../workflowruns"]
+        wr[("WorkflowRun CR")]
+        cm["controller-manager, workflowrun reconciler<br/>1. resolve the Workflow template<br/>2. find the workflow plane for the org<br/>3. render the Argo Workflow<br/>4. make sure namespace, SA, Role exist<br/>5. apply the Argo Workflow<br/>6. watch it, copy phase and tasks back"]
+        gw["cluster-gateway<br/>gw-id per call"]
+    end
 
-  openchoreo-api                                       cluster-agent-workflowplane
-    POST .../workflowruns  --> WorkflowRun CR            |  dialled in to cluster-gateway
-                                   |                     |  passes k8s calls to the plane's API server
-  controller-manager               |                     v
-    workflowrun reconciler <-------+                   Kubernetes API of the workflow plane
-      1. resolve the Workflow (template)                 |
-      2. find the workflow plane for the org             |   namespace workflows-<org>
-      3. render the Argo Workflow                        |     Workflow <run-name>          (Argo CR)
-      4. make sure namespace, SA, Role exist   --------> |     pod <run>-checkout-<hash>
-      5. apply the Argo Workflow               (via      |     pod <run>-build-image-<hash>
-      6. watch it, copy phase and tasks back    gateway) |
-                                                         v
-  cluster-gateway  (gw-<id> per call)                  argo-workflow-controller
-                                                         runs the pods, sets Workflow.status
+    subgraph wp["Workflow plane (namespace openchoreo-workflow-plane)"]
+        agent["cluster-agent-workflowplane<br/>dialled in to cluster-gateway"]
+        k8s[("Kubernetes API of the workflow plane")]
+        argowf["Workflow (run-name), Argo CR<br/>namespace workflows-(org)"]
+        pods["pods: (run)-checkout-(hash)<br/>(run)-build-image-(hash)"]
+        argoctl["argo-workflow-controller<br/>runs the pods, sets Workflow.status"]
+    end
+
+    api --> wr -. "watches" .-> cm
+    cm --> gw -. "tunnel" .-> agent --> k8s --> argowf
+    argoctl --> argowf
+    argoctl --> pods
 ```
 
 ### 2.2 Components
@@ -428,6 +456,9 @@ real error is. Everything else below is for when that is not enough.
 
 Example of a failed build:
 
+<details>
+<summary>Example output (click to expand)</summary>
+
 ```
 $ kubectl get workflowrun -n <org> <run> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -443,8 +474,13 @@ $ kubectl get workflowrun -n <org> <run> -o json | jq -c .status.runReference
 {"apiVersion":"argoproj.io/v1alpha1","kind":"Workflow","name":"<run>","namespace":"workflows-<org>"}
 ```
 
+</details>
+
 So the control plane already tells us which step failed and where the Argo Workflow lives. Now the
 workflow plane:
+
+<details>
+<summary>Example output (click to expand)</summary>
 
 ```
 $ kubectl get workflow -n workflows-<org> <run> -o json \
@@ -461,6 +497,8 @@ NAME                                                   READY   STATUS      RESTA
 <run>-build-image-<hash>   0/2     Error       0          125m
 <run>-checkout-<hash>      0/2     Completed   0          125m
 ```
+
+</details>
 
 The step's own output is in the `main` container of the failed pod:
 
@@ -515,21 +553,25 @@ deleted or renamed, the gateway pod restarted (agents reconnect on their own).
 
 ### 3.1 Diagram
 
-```
-  CONTROL PLANE                                              DATA PLANE  (namespace openchoreo-data-plane)
+```mermaid
+flowchart LR
+    subgraph cp["Control plane"]
+        comp["Component"] --> crel["ComponentRelease<br/>(the rendered component)"]
+        rb["ReleaseBinding<br/>one per environment<br/>created by deploy or promote"]
+        cm["controller-manager<br/>releasebinding reconciler: resolve env, data plane, connections, produce the RenderedRelease<br/>renderedrelease reconciler: apply every resource on the target plane, watch health"]
+        gw["cluster-gateway<br/>gw-id per call"]
+    end
 
-  Component  --> ComponentRelease   (controller renders        cluster-agent-dataplane
-                                     the component)              |  dialled in to cluster-gateway
-       promote / deploy                                          v
-  ReleaseBinding (per environment)                             Kubernetes API of the data plane
-       |                                                         |
-  controller-manager                                             |  namespace dp-<org>-<project>-<env>-<hash>
-    releasebinding reconciler: resolve env, data plane,          |    Deployment, Service, HTTPRoute,
-      connections; produce the RenderedRelease                   |    ConfigMap, AgentgatewayBackend, ...
-    renderedrelease reconciler: apply every resource   --------> |
-      on the target plane, watch their health          (via      |  gateway-default (Envoy) serves the
-                                                        gateway) |    app's public endpoint
-  cluster-gateway  (gw-<id> per call)
+    subgraph dp["Data plane (namespace openchoreo-data-plane)"]
+        agent["cluster-agent-dataplane<br/>dialled in to cluster-gateway"]
+        k8s[("Kubernetes API of the data plane")]
+        res["namespace dp-(org)-(project)-(env)-(hash)<br/>Deployment, Service, HTTPRoute,<br/>ConfigMap, AgentgatewayBackend, ..."]
+        envoy["gateway-default (Envoy)<br/>serves the app's public endpoint"]
+    end
+
+    crel --> rb -. "watches" .-> cm
+    cm --> gw -. "tunnel" .-> agent --> k8s --> res
+    envoy --> res
 ```
 
 The data-plane namespace for a component is found by labels, not by name. The hash at the end is
@@ -561,6 +603,9 @@ S3.
 
 Example:
 
+<details>
+<summary>Example output (click to expand)</summary>
+
 ```
 $ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -574,6 +619,8 @@ $ kubectl logs -n openchoreo-control-plane deploy/controller-manager -c manager 
 $ kubectl logs -n openchoreo-control-plane deploy/cluster-gateway --since=1h | grep <component>-<env>-env-configs | tail -1
 {"time":"2026-12-10T05:58:26.976348451Z","level":"INFO","msg":"HTTP proxy request received","requestId":"gw-58fb9d9b6fd52b58","planeType":"dataplane","planeID":"default","cr":"/<dataplane>","target":"k8s","path":"/api/v1/namespaces/dp-<org>-<project>-<env>-<hash>/configmaps/<component>-<env>-env-configs-d198978f","method":"PATCH"}
 ```
+
+</details>
 
 Reading: `ReleaseSynced=True` means the control plane did its part. The apply of a ConfigMap into
 the project's production namespace failed because that namespace does not exist on the data plane.
@@ -601,6 +648,9 @@ inside the plane.
 
 Example:
 
+<details>
+<summary>Example output (click to expand)</summary>
+
 ```
 $ kubectl get releasebinding -n <org> <component>-<env> \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' | grep Ready=
@@ -616,6 +666,8 @@ $ kubectl get pods -n $NS | grep <component>
 <deployment>-74cbb9dfb7-wln56   1/1     Running            0          43h
 <deployment>-75c4889596-9mdkj   0/1     ImagePullBackOff   0          10h
 ```
+
+</details>
 
 Reading: a new image was rolled out, the new pod cannot pull it, the old pod is still serving. So
 the app is up but on the old version, and the rollout is stuck. From here it is ordinary
